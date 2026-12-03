@@ -1,7 +1,8 @@
 import json
 import uuid
+from django.db import transaction
 from django.utils.timezone import now
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, action
@@ -15,13 +16,15 @@ from rest_framework.viewsets import ModelViewSet
 from rest_framework_csv import renderers
 from django.core.files.base import ContentFile
 
-from profiles.models import Organization, Membership
+from profiles.models import Organization, Membership, CustomGroup
 from api.pagination import DynamicChoicePagination
 from api.serializers.submissions import SubmissionCreationSerializer, SubmissionSerializer, SubmissionFilesSerializer
 from competitions.models import Submission, SubmissionDetails, Phase, CompetitionParticipant
 from leaderboards.strategies import put_on_leaderboard_by_submission_rule
 from leaderboards.models import SubmissionScore, Column, Leaderboard
 import logging
+
+from utils.data import make_url_sassy
 logger = logging.getLogger(__name__)
 
 
@@ -142,11 +145,15 @@ class SubmissionViewSet(ModelViewSet):
                 'participant__user',
                 'owner',
                 'data',
+                'task',
             ).prefetch_related(
                 'children',
                 'scores',
                 'scores__column',
-                'task',
+                Prefetch(
+                    'phase__competition__participant_groups',
+                    queryset=CustomGroup.objects.prefetch_related('user_set'),
+                ),
             )
         elif self.action in ['delete_many', 're_run_many_submissions', 'resubmit_many_submissions']:
             try:
@@ -314,7 +321,7 @@ class SubmissionViewSet(ModelViewSet):
         submission = self.get_object()
         if not self.has_admin_permission(request.user, submission):
             if submission.owner != request.user:
-                raise PermissionDenied(f'You do not have permission to cancel submissions')
+                raise PermissionDenied('You do not have permission to cancel submissions')
         for child in submission.children.all():
             child.cancel()
         canceled = submission.cancel()
@@ -477,7 +484,7 @@ class SubmissionViewSet(ModelViewSet):
 
         return Response({'migrated': migrated, 'skipped': skipped})
 
-    # TODO: The 3 functions download many should be bundled inside a genereic with the function like "get_prediction_result" as a parameter instead of the same code 3 times
+    # TODO: The 3 functions download many should be bundled inside a generic with the function like "get_prediction_result" as a parameter instead of the same code 3 times
     @action(detail=False, methods=('POST',))
     def download_many_submissions(self, request):
         return self._download_many_files(request=request, file_type='submission')
@@ -584,7 +591,7 @@ class SubmissionViewSet(ModelViewSet):
     @action(detail=True, methods=('GET',))
     def get_detail_result(self, request, pk):
         # Soft-deleted submissions are not found
-        submission = get_object_or_404(Submission, pk=pk, is_soft_deleted=False)
+        submission = get_object_or_404(Submission.objects.select_related('phase', 'phase__competition', 'owner', 'data',), pk=pk, is_soft_deleted=False)
         competition = submission.phase.competition
         user = request.user
 
@@ -632,8 +639,11 @@ class SubmissionViewSet(ModelViewSet):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-        data = SubmissionFilesSerializer(submission, context=self.get_serializer_context()).data
-        return Response(data.get("detailed_result"), status=status.HTTP_200_OK)
+        url = (
+            make_url_sassy(submission.detailed_result.name)
+            if submission.detailed_result.name else None
+        )
+        return Response(url, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=('GET',))
     def toggle_public(self, request, pk):
@@ -692,31 +702,42 @@ def upload_submission_scores(request, submission_pk):
     if "scores" not in request.data:
         raise ValidationError("'scores' required.")
 
-    # Reject the upload if this submission already has scores, so a repeated upload does not add duplicate score rows
-    if submission.scores.filter(column__leaderboard=submission.phase.leaderboard).exists():
-        logger.warning(f"Rejected score upload for submission {submission_pk}: scores already uploaded")
-        return Response(
-            {"detail": "Scores have already been uploaded for this submission."},
-            status=status.HTTP_409_CONFLICT,
-        )
+    # Create all score rows and update the leaderboard in one transaction, so a crash halfway cannot leave
+    # partial scores behind that would make every retry of this upload get a 409.
+    with transaction.atomic():
+        # Lock the parent row first (for a child of a multi-task submission), so sibling uploads run one after the
+        # other and each sees the scores of the ones before it when the leaderboard strategy checks whether every
+        # child has scores. Always lock the parent before the child to keep a single lock order.
+        if submission.parent_id is not None:
+            Submission.objects.select_for_update().get(pk=submission.parent_id)
+        # Lock the submission row so two concurrent uploads cannot both pass the duplicate check below
+        submission = Submission.objects.select_for_update().get(pk=submission.pk)
 
-    competition_columns = submission.phase.leaderboard.columns.values_list('key', flat=True)
+        # Reject the upload if this submission already has scores, so a repeated upload does not add duplicate score rows
+        if submission.scores.filter(column__leaderboard=submission.phase.leaderboard).exists():
+            logger.warning(f"Rejected score upload for submission {submission_pk}: scores already uploaded")
+            return Response(
+                {"detail": "Scores have already been uploaded for this submission."},
+                status=status.HTTP_409_CONFLICT,
+            )
 
-    for column_key, score in request.data.get("scores").items():
-        if column_key not in competition_columns:
-            continue
-        score = SubmissionScore.objects.create(
-            score=score,
-            column=Column.objects.get(leaderboard=submission.phase.leaderboard, key=column_key)
-        )
-        submission.scores.add(score)
-        if submission.parent:
-            submission.parent.scores.add(score)
-            submission.parent.calculate_scores()
-        else:
-            submission.calculate_scores()
+        competition_columns = submission.phase.leaderboard.columns.values_list('key', flat=True)
 
-    put_on_leaderboard_by_submission_rule(request, submission_pk, submission_rule)
+        for column_key, score in request.data.get("scores").items():
+            if column_key not in competition_columns:
+                continue
+            score = SubmissionScore.objects.create(
+                score=score,
+                column=Column.objects.get(leaderboard=submission.phase.leaderboard, key=column_key)
+            )
+            submission.scores.add(score)
+            if submission.parent:
+                submission.parent.scores.add(score)
+                submission.parent.calculate_scores()
+            else:
+                submission.calculate_scores()
+
+        put_on_leaderboard_by_submission_rule(request, submission_pk, submission_rule)
     return Response()
 
 
