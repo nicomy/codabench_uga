@@ -2,13 +2,7 @@ from playwright.sync_api import expect, Page
 import toml
 import pytest
 import re
-import os
 from loguru import logger
-
-if os.environ.get("CI", "false").lower() == "true":
-    ci = True
-else:
-    ci = False
 
 data = toml.load("config/config.toml")
 
@@ -24,8 +18,8 @@ def browser_context_args(browser_context_args):
 
 def run_tests(page, competition, submission, expected_result="Finished") -> None:
     page.goto("/")
-    page.get_by_role("link", name=" Benchmarks/Competitions").click()
-    page.get_by_role("link", name=" Upload").click()
+    page.get_by_role("link", name="Benchmarks/Competitions").click()
+    page.get_by_role("link", name="Upload", exact=True).click()
     with page.expect_file_chooser() as fc_info:
         page.get_by_role("button", name="").click()
     file_chooser = fc_info.value
@@ -60,6 +54,7 @@ def run_tests(page, competition, submission, expected_result="Finished") -> None
         except:
             page.locator("td:nth-child(7) > span > .icon").first.click(timeout=300)
         page.locator("div").filter(has_text=re.compile(r"^Results$")).click()
+        page.reload()
         expect(
             page.locator("#leaderboardTable").get_by_role(
                 "link", name=data["default_user"]["username"]
@@ -139,11 +134,10 @@ def test_v18_autowsl(page: Page):
 
 
 # Skip this test if in the CI
-@pytest.mark.skipif(ci, reason="Works locally but fails in the CI because of CELERY_TASK_ALWAYS_EAGER = True")
 def test_v2_multiTask(page: Page) -> None:
     page.goto("/")
-    page.get_by_role("link", name=" Benchmarks/Competitions").click()
-    page.get_by_role("link", name=" Upload").click()
+    page.get_by_role("link", name="Benchmarks/Competitions").click()
+    page.get_by_role("link", name="Upload", exact=True).click()
     with page.expect_file_chooser() as fc_info:
         page.get_by_role("button", name="").click()
     file_chooser = fc_info.value
@@ -159,7 +153,7 @@ def test_v2_multiTask(page: Page) -> None:
     # Wait for Finished to show. If it does not, catch the error and reload the page in case the page didn't update automatically
     try:
         expect(page.get_by_role("cell", name="Finished")).to_be_visible(timeout=35000)
-    except:
+    except Exception:
         page.reload()
         expect(page.get_by_role("cell", name="Finished")).to_be_visible(timeout=2000)
     # Add to leaderboard and see if shows
@@ -167,9 +161,10 @@ def test_v2_multiTask(page: Page) -> None:
     submission_Id = text.split(None, 1)
     try:
         page.locator("td:nth-child(6) > span > .icon").first.click(timeout=300)
-    except:
+    except Exception:
         page.locator("td:nth-child(7) > span > .icon").first.click(timeout=300)
     page.locator("div").filter(has_text=re.compile(r"^Results$")).click()
+    page.reload()
     expect(
         page.locator("#leaderboardTable").get_by_role(
             "link", name=data["default_user"]["username"]
@@ -186,18 +181,17 @@ def test_v2_multiTask(page: Page) -> None:
             ).to_be_visible()
             found = True
             break
-        except:
+        except Exception:
             pass
     if not found:
         assert 0, "Submission not found in the leaderboard"
 
 
 # Skip this test if in the CI
-@pytest.mark.skipif(ci, reason="Works locally but fails in the CI because of CELERY_TASK_ALWAYS_EAGER = True")
 def test_v2_multiTaskFactSheet(page: Page) -> None:
     page.goto("/")
-    page.get_by_role("link", name=" Benchmarks/Competitions").click()
-    page.get_by_role("link", name=" Upload").click()
+    page.get_by_role("link", name="Benchmarks/Competitions").click()
+    page.get_by_role("link", name="Upload", exact=True).click()
     with page.expect_file_chooser() as fc_info:
         page.get_by_role("button", name="").click()
     file_chooser = fc_info.value
@@ -230,6 +224,7 @@ def test_v2_multiTaskFactSheet(page: Page) -> None:
     except:
         page.locator("td:nth-child(7) > span > .icon").first.click(timeout=300)
     page.locator("div").filter(has_text=re.compile(r"^Results$")).click()
+    page.reload()
     expect(
         page.locator("#leaderboardTable").get_by_role(
             "link", name=data["default_user"]["username"]

@@ -190,6 +190,7 @@
 
         self.update_queues = function (filters) {
             filters = filters || {}
+            _.defaults(filters, {page_size: 25})
             let show_public_queues = $(self.refs.public).prop('checked')
             if (show_public_queues) {
                 filters.public = true
@@ -276,7 +277,14 @@
                     self.update_queues()
                 })
                 .fail(function (response) {
-                    toastr.error("An error occurred!")
+                    let errorMsg = 
+                        _.get(response, 'responseJSON.detail') || 
+                        _.get(response, 'responseJSON.error') || 
+                        _.get(response, 'responseJSON.message') || 
+                        _.get(response, 'statusText') || 
+                        "An unknown error occurred!"
+
+                    toastr.error(errorMsg)
                 })
         }
 

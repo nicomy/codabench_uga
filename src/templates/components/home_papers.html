@@ -1,0 +1,16 @@
+{# Hall of Papers preview on the home page: 3 latest papers + "View all" link. #}
+{# Expects `latest_papers` in the context. #}
+
+{% if latest_papers %}
+<div class="page-section">
+    <div class="page-section-header">
+        <h2 class="page-section-title">Cited by</h2>
+        <a class="page-section-view-all" href="{% url 'papers:list' %}">View all <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+    </div>
+    <div class="card-grid">
+        {% for paper in latest_papers %}
+            {% include "components/paper.html" with paper=paper %}
+        {% endfor %}
+    </div>
+</div>
+{% endif %}

@@ -48,3 +48,4 @@ my-postgres.conf
 tests/config/state.json
 *.old
 *copy.yml
+.vscode/*

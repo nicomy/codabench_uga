@@ -5,7 +5,8 @@ import io
 import botocore.exceptions
 from django.conf import settings
 from django.core.files.base import ContentFile
-from django.db import models
+from django.core.validators import RegexValidator
+from django.db import models, transaction
 from django.db.models import Q
 from django.urls import reverse
 from django.utils.timezone import now
@@ -13,7 +14,7 @@ from decimal import Decimal
 
 from celery_config import app, app_for_vhost
 from leaderboards.models import SubmissionScore, Column
-from profiles.models import CustomGroup, User, Organization
+from profiles.models import CustomGroup, User, Organization, Membership
 from utils.data import PathWrapper
 from utils.storage import BundleStorage
 from PIL import Image
@@ -22,6 +23,38 @@ from tasks.models import Task
 
 import logging
 logger = logging.getLogger(__name__)
+
+
+hex_color_validator = RegexValidator(
+    regex=r'^#[0-9A-Fa-f]{6}$',
+    message="Color must be a valid hex code (e.g. #2185d0).",
+)
+
+
+class TagCategory(models.Model):
+    name = models.CharField(max_length=256, unique=True, default="Other")
+    color = models.CharField(
+        max_length=7,
+        default="#f1f4f7",
+        validators=[hex_color_validator]
+    )
+
+    class Meta:
+        verbose_name_plural = "Tag categories"
+
+    def __str__(self):
+        return self.name
+
+
+class Tag(models.Model):
+    name = models.CharField(max_length=256, default="Other")
+    category = models.ForeignKey(TagCategory, on_delete=models.CASCADE, related_name='tags')
+
+    class Meta:
+        unique_together = ('name', 'category')
+
+    def __str__(self):
+        return f"{self.name} ({self.category.name})"
 
 
 class Competition(models.Model):
@@ -38,6 +71,8 @@ class Competition(models.Model):
     logo_icon = models.ImageField(upload_to=PathWrapper('logos', manual_override=True), null=True, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                    related_name="competitions")
+
+    tags = models.ManyToManyField(Tag, blank=True, related_name='competitions')
     created_when = models.DateTimeField(default=now)
     collaborators = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="collaborations", blank=True)
     published = models.BooleanField(default=False)
@@ -61,7 +96,6 @@ class Competition(models.Model):
     queue = models.ForeignKey('queues.Queue', on_delete=models.SET_NULL, null=True, blank=True,
                               related_name='competitions')
 
-    allow_robot_submissions = models.BooleanField(default=False)
     # we use filed type to distinguish 'competition' and 'benchmark'
     competition_type = models.CharField(max_length=128, choices=COMPETITION_TYPE, default=COMPETITION)
 
@@ -133,10 +167,30 @@ class Competition(models.Model):
         :param next_phase: The new phase object we are entering
         """
 
+        if (
+            current_phase.competition_id != self.pk
+            or next_phase.competition_id != self.pk
+            or current_phase.pk == next_phase.pk
+        ):
+            logger.error(f"Invalid migration request on competition pk={self.pk}: phases pk={current_phase.pk} -> pk={next_phase.pk}")
+            return
+
+        if next_phase.end and next_phase.end <= now():
+            logger.warning(f"Migration to phase pk={next_phase.pk} refused: the phase has ended ({next_phase.end})")
+            return
+
         if not force_migration:
             logger.info(f"Checking for submissions that may still be running competition pk={self.pk}")
-            status_list = [Submission.CANCELLED, Submission.FINISHED, Submission.FAILED, Submission.NONE]
-            if current_phase.submissions.exclude(status__in=status_list).exists():
+            if current_phase.submissions.filter(
+                is_soft_deleted=False,
+            ).exclude(
+                status__in=(
+                    Submission.CANCELLED,
+                    Submission.FINISHED,
+                    Submission.FAILED,
+                    Submission.NONE,
+                )
+            ).exists():
                 logger.info(f"Some submissions still marked as processing for competition pk={self.pk}")
                 self.is_migrating_delayed = True
                 self.save()
@@ -150,30 +204,36 @@ class Competition(models.Model):
         self.is_migrating = True
         self.save()
 
-        # Get submissions of current phase with finished status and which are on leaderboard
         submissions = Submission.objects.filter(
             phase=current_phase,
             is_migrated=False,
+            is_soft_deleted=False,
             parent__isnull=True,
-            leaderboard__isnull=False,
-            status=Submission.FINISHED
-        )
+        ).filter(
+            Q(leaderboard__isnull=False)
+            | Q(
+                children__leaderboard__isnull=False,
+                children__is_soft_deleted=False,
+            )
+        ).distinct().prefetch_related('children')
 
         for submission in submissions:
-            new_submission = Submission(
-                created_by_migration=current_phase,
-                participant=submission.participant,
-                phase=next_phase,
-                owner=submission.owner,
-                data=submission.data,
+            if not submission.can_migrate:
+                continue
+
+            new_submission = submission.migrate_to(
+                next_phase,
+                start=next_phase.start <= now(),
+                mark_as_migrated=True,
             )
-            new_submission.save(ignore_submission_limit=True)
-            new_submission.start()
 
-            submission.is_migrated = True
-            submission.save()
+            if new_submission is None:
+                logger.warning(
+                    "Submission pk=%s could not be migrated.",
+                    submission.pk,
+                )
+                continue
 
-        # To check for submissions being migrated, does not allow to enter new submission
         next_phase.has_been_migrated = True
         next_phase.save()
 
@@ -303,6 +363,8 @@ class Phase(models.Model):
     index = models.PositiveIntegerField()
     start = models.DateTimeField()
     end = models.DateTimeField(null=True, blank=True)
+    is_parallel = models.BooleanField(default=False)
+    is_locked_phase = models.BooleanField(default=False)
     name = models.CharField(max_length=256)
     description = models.TextField(null=True, blank=True)
     execution_time_limit = models.PositiveIntegerField(default=60 * 10)
@@ -315,6 +377,14 @@ class Phase(models.Model):
     has_max_submissions = models.BooleanField(default=True)
     max_submissions_per_day = models.PositiveIntegerField(default=5, null=True, blank=True)
     max_submissions_per_person = models.PositiveIntegerField(default=100, null=True, blank=True)
+
+    PARTICIPANT_SCOPE = 'participant'
+    ORGANIZATION_SCOPE = 'organization'
+    MAX_SUBMISSIONS_SCOPE_CHOICES = (
+        (PARTICIPANT_SCOPE, 'Participant'),
+        (ORGANIZATION_SCOPE, 'Organization'),
+    )
+    max_submissions_scope = models.CharField(max_length=128, choices=MAX_SUBMISSIONS_SCOPE_CHOICES, default=PARTICIPANT_SCOPE)
 
     tasks = models.ManyToManyField('tasks.Task', blank=True, related_name='phases', through='PhaseTaskInstance')
 
@@ -334,32 +404,63 @@ class Phase(models.Model):
     def published(self):
         return self.competition.published
 
+    def get_quota_submission_querysets(self, user):
+        """Returns the submissions counted against the user's submission limits.
+
+        Returns:
+            [(organization, queryset)], organization is None when counting per participant
+        """
+        # Resubmissions are started by organizers and do not use the participant's quota
+        qs = self.submissions.filter(parent__isnull=True, resubmitted_from__isnull=True).exclude(status='Failed')
+        if self.max_submissions_scope == self.ORGANIZATION_SCOPE:
+            # A team's usage is every submission made by its current (non-invited) members
+            organizations = Organization.objects.filter(
+                membership__user=user,
+                membership__group__in=Membership.ALL_GROUP,
+            ).distinct()
+            querysets = [
+                (organization, qs.filter(owner__in=Membership.objects.filter(
+                    organization=organization,
+                    group__in=Membership.ALL_GROUP,
+                ).values('user')))
+                for organization in organizations
+            ]
+            if querysets:
+                return querysets
+        return [(None, qs.filter(owner=user))]
+
     def can_user_make_submissions(self, user):
-        """Takes a user and checks how many submissions they've made vs the max.
+        """Takes a user and checks how many submissions they (or their teams) have made vs the max.
 
         Returns:
             (can_make_submissions, reason_if_not)
         """
-        if not self.has_max_submissions or (user.is_bot and self.competition.allow_robot_submissions):
+        if self.is_locked_phase:
+            return False, 'This phase is locked: it only accepts migrated submissions'
+        if not self.has_max_submissions:
             return True, None
 
-        qs = self.submissions.filter(owner=user, parent__isnull=True).exclude(status='Failed')
-        total_submission_count = qs.count()
-        daily_submission_count = qs.filter(created_when__date=now().date()).count()
+        for organization, qs in self.get_quota_submission_querysets(user):
+            total_submission_count = qs.count()
+            daily_submission_count = qs.filter(created_when__date=now().date()).count()
 
-        if self.max_submissions_per_day:
-            if daily_submission_count >= self.max_submissions_per_day:
-                return False, 'Reached maximum allowed submissions for today for this phase'
-        if self.max_submissions_per_person:
-            if total_submission_count >= self.max_submissions_per_person:
-                return False, 'Reached maximum allowed submissions for this phase'
+            if self.max_submissions_per_day:
+                if daily_submission_count >= self.max_submissions_per_day:
+                    if organization:
+                        return False, f'Team "{organization.name}" has reached the maximum allowed submissions for today for this phase'
+                    return False, 'Reached maximum allowed submissions for today for this phase'
+            if self.max_submissions_per_person:
+                if total_submission_count >= self.max_submissions_per_person:
+                    if organization:
+                        return False, f'Team "{organization.name}" has reached the maximum allowed submissions for this phase'
+                    return False, 'Reached maximum allowed submissions for this phase'
         return True, None
 
     @property
     def is_active(self):
         """ Returns true when this phase of the competition is on-going. """
         if not self.end:
-            return True
+            return self.start < now()
         else:
             return self.start < now() < self.end
 
@@ -367,21 +468,18 @@ class Phase(models.Model):
         """
         Checks for if we need to migrate current phase submissions to next phase.
         """
-        current_phase = self.competition.phases.get(index=self.index - 1)
         next_phase = self
+        current_phase = self.competition.phases.filter(index=self.index - 1).first()
 
-        # Check for next phase and see if it has auto_migration enabled
-        try:
-            if not next_phase.has_been_migrated:
-                logger.info(
-                    f"Checking for needed migrations on competition pk={self.competition.pk}, "
-                    f"current phase: {current_phase.index}, next phase: {next_phase.index}")
-                self.competition.apply_phase_migration(current_phase, next_phase)
+        if current_phase is None:
+            logger.error("This competition is missing the previous phase to migrate from.")
+            return
 
-        except next_phase.DoesNotExist:
-            logger.error(f"This competition is missing the next phase to migrate to.")
-        except current_phase.DoesNotExist:
-            logger.error(f"This competition is missing the previous phase to migrate from.")
+        if not next_phase.has_been_migrated:
+            logger.info(
+                f"Checking for needed migrations on competition pk={self.competition.pk}, "
+                f"current phase: {current_phase.index}, next phase: {next_phase.index}")
+            self.competition.apply_phase_migration(current_phase, next_phase)
 
 
 class PhaseTaskInstance(models.Model):
@@ -456,6 +554,8 @@ class Submission(models.Model):
         (FAILED, "Failed"),
     )
 
+    RERUNNABLE_STATUSES = (FINISHED, FAILED, CANCELLED)
+
     description = models.CharField(max_length=240, default="", blank=True, null=True)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, related_name='submission', on_delete=models.DO_NOTHING)
     organization = models.ForeignKey(Organization, related_name='submissions', on_delete=models.DO_NOTHING, null=True)
@@ -497,6 +597,7 @@ class Submission(models.Model):
     scoring_worker_hostname = models.CharField(max_length=255, blank=True, null=True)
     queue = models.ForeignKey('queues.Queue', on_delete=models.SET_NULL, null=True, blank=True,
                               related_name='submissions')
+    selected_groups = models.ManyToManyField('profiles.CustomGroup', blank=True, related_name='submissions_selected_in')
     is_migrated = models.BooleanField(default=False)
     created_by_migration = models.ForeignKey(Phase, related_name='migrated_submissions', on_delete=models.CASCADE,
                                              null=True,
@@ -506,6 +607,8 @@ class Submission(models.Model):
 
     has_children = models.BooleanField(default=False)
     parent = models.ForeignKey('Submission', on_delete=models.CASCADE, blank=True, null=True, related_name='children')
+    # Set when an organizer resubmits a submission on the current phase tasks
+    resubmitted_from = models.ForeignKey('Submission', on_delete=models.SET_NULL, blank=True, null=True, related_name='resubmissions')
 
     fact_sheet_answers = models.JSONField(null=True, blank=True, max_length=4096)
 
@@ -517,65 +620,62 @@ class Submission(models.Model):
     def __str__(self):
         return f"{self.phase.competition.title} submission PK={self.pk} by {self.owner.username}"
 
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=['phase', 'is_soft_deleted', '-id'],
+                name='sub_phase_del_id_idx',
+            ),
+            models.Index(
+                fields=['phase', 'owner', 'created_when'],
+                name='sub_phase_owner_created_idx',
+            ),
+            models.Index(
+                fields=['phase'],
+                condition=models.Q(
+                    leaderboard__isnull=False,
+                    is_soft_deleted=False,
+                ),
+                name='sub_phase_on_lb_idx',
+            ),
+            models.Index(
+                fields=['-created_when', '-id'],
+                condition=models.Q(is_soft_deleted=False),
+                name='sub_active_created_idx',
+            ),
+            models.Index(
+                fields=['status'],
+                condition=models.Q(
+                    is_soft_deleted=False,
+                    status__in=[
+                        'Submitting',
+                        'Submitted',
+                        'Preparing',
+                        'Running',
+                        'Scoring',
+                    ],
+                ),
+                name='sub_pending_status_idx',
+            ),
+        ]
+
     def soft_delete(self):
         """
-        Soft delete the submission: remove files but keep record in DB.
-        Also deletes associated SubmissionDetails and cleans up storage.
-        Also removes organization reference from the submission
+        Soft deletes the submission and its children: their records stay and are marked as soft deleted,
+        everything else is deleted (logs, scores, zip and files). See SubmissionDeleter.
         """
-
-        # Remove related files from storage
-        # 'save=False' prevents a database save, which is handled later after marking the submission as soft-deleted.
-        self.prediction_result.delete(save=False)
-        self.prediction_result_file_size = 0
-        self.scoring_result.delete(save=False)
-        self.scoring_result_file_size = 0
-        self.detailed_result.delete(save=False)
-        self.detailed_result_file_size = 0
-
-        # Delete related SubmissionDetails files and records
-        for detail in self.details.all():
-            detail.data_file.delete(save=False)  # Delete file from storage
-            detail.delete()  # Remove record from DB
-
-        # Clear the data field if no other submissions are using it
-        if self.data:
-            other_submissions_using_data = Submission.objects.filter(data=self.data).exclude(pk=self.pk).exists()
-            if not other_submissions_using_data:
-                self.data.delete()
-
-        # Clear the data field for this submission
-        self.data = None
-
-        # Clear the organization field for this submission
-        self.organization = None
-
-        # Mark submission as deleted
-        self.is_soft_deleted = True
-        self.soft_deleted_when = now()
-        self.save()
+        # Imported here because submission_deletion imports this module
+        from competitions.submission_deletion import SubmissionDeleter
+        SubmissionDeleter(submissions=[self]).soft_delete()
 
     def delete(self, **kwargs):
-
-        # Check if any other submissions are using the same data
-        if self.data:
-            other_submissions_using_data = Submission.objects.filter(data=self.data).exclude(pk=self.pk).exists()
-
-            if not other_submissions_using_data:
-                # If no other submissions are using the same data, delete it
-                self.data.delete()
-
-        # Also clean up details on delete
-        self.details.all().delete()
-
-        # Decrement the submissions_count for the competition on submission deletion
-        # Fetching competition from the phase of this submission
-        competition = self.phase.competition
-        super().delete(**kwargs)
-        # Ensure submissions_count stays non-negative
-        if competition.submissions_count > 0:
-            competition.submissions_count -= 1
-            competition.save()
+        """
+        Deletes the submission with its children, logs, scores, zip and their files,
+        and lowers the competition's submission count (see SubmissionDeleter)
+        """
+        # Imported here because submission_deletion imports this module
+        from competitions.submission_deletion import SubmissionDeleter
+        SubmissionDeleter(submissions=[self]).delete()
 
     def save(self, ignore_submission_limit=False, **kwargs):
         is_new = self.pk is None
@@ -614,90 +714,506 @@ class Submission(models.Model):
             self.phase.competition.submissions_count += 1
             self.phase.competition.save()
 
-    def start(self, tasks=None):
+    def start(self, tasks=None, group_ids=None, create_only=False):
         from .tasks import run_submission
-        run_submission(self.pk, tasks=tasks)
+        run_submission(self.pk, tasks=tasks, group_ids=group_ids, create_only=create_only)
 
     def run(self):
         # get tasks from the phase
         tasks = self.phase.tasks.all()
-        # start submission providing the tasks
-        self.start(tasks=tasks)
+        group_ids = list(self.selected_groups.values_list('id', flat=True))
+        # start submission providing the tasks and groups ids
+        self.start(tasks=tasks, group_ids=group_ids)
         return self
 
-    def re_run(self, task=None):
+    def resubmit(self):
+        """New submission with the same upload, run on the current phase tasks as if the participant submitted it again"""
+        # A child only ran on one task, resubmit the whole parent submission instead
+        if self.parent:
+            return self.parent.resubmit()
+        sub = Submission(
+            owner=self.owner,
+            participant=self.participant,
+            phase=self.phase,
+            data=self.data,
+            md5=self.md5,
+            name=self.name,
+            description=self.description,
+            fact_sheet_answers=self.fact_sheet_answers,
+            queue=self.phase.competition.queue,
+            organization=self.organization,
+            resubmitted_from=self,
+        )
+        sub.save(ignore_submission_limit=True)
+        sub.selected_groups.set(self.selected_groups.all())
+        return sub.run()
 
-        # task to use in the new submission
-        new_submission_task = task or self.task
+    @property
+    def can_migrate(self):
+        """
+        A standalone submission can migrate when it is Finished.
 
-        # set is_specific_task_re_run
-        is_specific_task_re_run = bool(task)
+        A parent submission can migrate when all its non-deleted
+        children are terminal and at least one is Finished.
+        """
+        if self.is_soft_deleted or self.parent_id:
+            return False
 
-        flag_rerun_specific_task_or_has_no_children = False
-        # Check if this submission needs to rerun on specific children or has no children
-        if not self.has_children or is_specific_task_re_run:
-            flag_rerun_specific_task_or_has_no_children = True
+        if not self.has_children:
+            return self.status == Submission.FINISHED
 
-        # Check if task exists in case of specific task rerun or no children
-        if flag_rerun_specific_task_or_has_no_children and new_submission_task is None:
-            logger.error(f"Cannot rerun `{self}` because the task is None (deleted)")
-            return None
-        else:
-            children_tasks = self.children.values_list('task', flat=True)
-            if None in children_tasks:
-                logger.error(f"Cannot rerun `{self}` because one or more children submission tasks are None (deleted)")
+        statuses = {
+            child.status
+            for child in self.children.all()
+            if not child.is_soft_deleted
+        }
+
+        return (
+            Submission.FINISHED in statuses
+            and all(
+                status in (
+                    Submission.FINISHED,
+                    Submission.FAILED,
+                    Submission.CANCELLED,
+                )
+                for status in statuses
+            )
+        )
+
+    def migrate_to(self, destination_phase, start=True, mark_as_migrated=False):
+        with transaction.atomic():
+            source = Submission.objects.select_for_update().filter(
+                pk=self.pk,
+                parent__isnull=True,
+                is_soft_deleted=False,
+            ).first()
+
+            if source is None:
                 return None
 
-        # Create a new submission
-        submission_arg_dict = {
-            'owner': self.owner,
-            'task': new_submission_task,
-            'phase': self.phase,
-            'data': self.data,
-            'has_children': self.has_children,
-            'is_specific_task_re_run': is_specific_task_re_run,
-            'fact_sheet_answers': self.fact_sheet_answers,
-            'queue': self.phase.competition.queue
-        }
-        sub = Submission(**submission_arg_dict)
-        sub.save(ignore_submission_limit=True)
+            if mark_as_migrated and source.is_migrated:
+                return None
 
-        # set tasks for rerunning
-        if flag_rerun_specific_task_or_has_no_children:
-            # in case of a submission with no children or specific task rerun
-            # submission with no children is same as submission with one task
-            tasks = [sub.task]
+            if (
+                destination_phase.competition_id != source.phase.competition_id
+                or destination_phase.pk == source.phase_id
+                or (
+                    destination_phase.end
+                    and destination_phase.end <= now()
+                )
+            ):
+                return None
+
+            if not source.can_migrate:
+                return None
+
+            pairs = []
+
+            if source.has_children:
+                finished = source.children.filter(
+                    status=Submission.FINISHED,
+                    is_soft_deleted=False,
+                ).order_by('pk')
+
+                dest_tasks = list(
+                    destination_phase.tasks.order_by('pk')
+                )
+
+                dest_pks = [task.pk for task in dest_tasks]
+
+                source_pks = list(
+                    source.phase.tasks.order_by('pk').values_list(
+                        'pk',
+                        flat=True,
+                    )
+                )
+
+                for child in finished:
+                    if child.task_id in dest_pks:
+                        task = dest_tasks[
+                            dest_pks.index(child.task_id)
+                        ]
+
+                    elif (
+                        child.task_id in source_pks
+                        and source_pks.index(child.task_id) < len(dest_tasks)
+                    ):
+                        task = dest_tasks[
+                            source_pks.index(child.task_id)
+                        ]
+
+                    else:
+                        continue
+
+                    pairs.append((child, task))
+
+                if not pairs:
+                    return None
+
+            new_submission = Submission(
+                created_by_migration=source.phase,
+                participant=source.participant,
+                phase=destination_phase,
+                owner=source.owner,
+                data=source.data,
+                organization=source.organization,
+                fact_sheet_answers=source.fact_sheet_answers,
+                has_children=bool(pairs),
+            )
+
+            new_submission.save(ignore_submission_limit=True)
+
+            for child, task in pairs:
+                Submission(
+                    owner=source.owner,
+                    phase=destination_phase,
+                    data=source.data,
+                    participant=source.participant,
+                    parent=new_submission,
+                    task=task,
+                    fact_sheet_answers=source.fact_sheet_answers,
+                    queue=child.queue,
+                    organization=source.organization,
+                ).save(ignore_submission_limit=True)
+
+            if mark_as_migrated:
+                source.is_migrated = True
+                source.save(update_fields=['is_migrated'])
+                self.is_migrated = True
+
+            if start and destination_phase.start <= now():
+                transaction.on_commit(new_submission.start)
+
+        return new_submission
+
+    def _reset_for_rerun(self, status=SUBMITTING, shared_with_children=False):
+        """
+        Clears the results of a previous run so that this same row can be run again.
+        """
+        self.prediction_result.delete(save=False)
+        self.scoring_result.delete(save=False)
+        self.detailed_result.delete(save=False)
+        self.prediction_result_file_size = None
+        self.scoring_result_file_size = None
+        self.detailed_result_file_size = None
+
+        for detail in self.details.all():
+            detail.data_file.delete(save=False)
+            detail.delete()
+
+        if shared_with_children:
+            # Keep every score that a child still owns
+            child_score_ids = SubmissionScore.objects.filter(submissions__parent=self).values('pk')
+            self.scores.exclude(pk__in=child_score_ids).delete()
         else:
-            # in case submission has multiple children or multiple task rerun
-            # tasks are gathered from the children submissions
-            tasks = Task.objects.filter(pk__in=self.children.values_list('task', flat=True))
+            own_scores = list(self.scores.all())
+            if own_scores:
+                if self.parent_id:
+                    # Child: scores are shared with the parent, detach them before deleting
+                    self.parent.scores.remove(*own_scores)
+                for score in own_scores:
+                    score.delete()
 
-        sub.start(tasks=tasks)
-        return sub
+        self.leaderboard = None
+        self.status = status
+        self.status_details = None
+        self.started_when = None
+        self.celery_task_id = None
+        self.ingestion_worker_hostname = None
+        self.scoring_worker_hostname = None
+        self.secret = uuid.uuid4()
+        self.save()
+
+    def re_run(self, task=None):
+        """Re-run this submission in place, keeping its ID and tasks."""
+        from competitions.tasks import send_submission_message
+
+        with transaction.atomic():
+            root = Submission.objects.select_for_update().filter(
+                pk=self.parent_id or self.pk,
+                is_soft_deleted=False,
+            ).first()
+
+            if root is None:
+                return None
+
+            if self.parent_id:
+                submission = Submission.objects.select_for_update().filter(
+                    pk=self.pk,
+                    parent=root,
+                    is_soft_deleted=False,
+                ).first()
+
+                if submission is None:
+                    return None
+
+                targets = [submission]
+
+            else:
+                submission = root
+
+                if submission.has_children:
+                    targets = list(
+                        submission.children.select_for_update().filter(
+                            is_soft_deleted=False,
+                        ).order_by('pk')
+                    )
+
+                    if not targets:
+                        return None
+
+                else:
+                    targets = [submission]
+
+            if submission.status not in (
+                Submission.FINISHED,
+                Submission.FAILED,
+                Submission.CANCELLED,
+            ):
+                return None
+
+            if any(
+                target.status not in (
+                    Submission.FINISHED,
+                    Submission.FAILED,
+                    Submission.CANCELLED,
+                )
+                for target in targets
+            ):
+                return None
+
+            if any(target.task_id is None for target in targets):
+                logger.error(
+                    "Cannot rerun submission %s because a task is missing.",
+                    submission.pk,
+                )
+                return None
+
+            # The family leaves the leaderboard.
+            Submission.objects.filter(
+                parent=root,
+                is_soft_deleted=False,
+            ).update(leaderboard=None)
+
+            for target in targets:
+                target._reset_for_rerun()
+
+                transaction.on_commit(
+                    lambda target=target: send_submission_message(
+                        target,
+                        {
+                            "kind": "status_update",
+                            "status": target.status,
+                        },
+                    ),
+                    robust=True,
+                )
+
+            if submission.parent_id:
+                root._reset_for_rerun(
+                    status=Submission.SUBMITTED,
+                    shared_with_children=True,
+                )
+
+                root.check_child_submission_statuses()
+
+            elif submission.has_children:
+                root._reset_for_rerun(
+                    status=Submission.SUBMITTED,
+                )
+
+                root.check_child_submission_statuses()
+
+            if submission.parent_id or submission.has_children:
+                transaction.on_commit(
+                    lambda: send_submission_message(
+                        root,
+                        {
+                            "kind": "status_update",
+                            "status": root.status,
+                        },
+                    ),
+                    robust=True,
+                )
+
+            if submission.has_children:
+                transaction.on_commit(submission.start)
+
+            else:
+                transaction.on_commit(
+                    lambda: submission.start(
+                        tasks=[submission.task]
+                    )
+                )
+
+        self.refresh_from_db()
+        return self
 
     def cancel(self, status=CANCELLED):
-        if self.status not in [Submission.CANCELLED, Submission.FAILED, Submission.FINISHED]:
-            if self.has_children:
-                for sub in self.children.all():
-                    sub.cancel(status=status)
-            celery_app = app
-            # If a custom queue is set, we need to fetch the appropriate celery app
-            # NOTE: We fetch the queue from submission and not from competition to be sure that we are using the correct queue
-            # Originally we were using queue from the competition (self.phase.competition.queue)
-            if self.queue:
-                celery_app = app_for_vhost(str(self.queue.vhost))
-            # We need to convert the UUID given by celery into a byte like object otherwise it won't work
-            celery_app.control.revoke(str(self.celery_task_id), terminate=True)
-            self.status = status
-            self.save()
-            return True
-        return False
+        from competitions.tasks import send_submission_message
+
+        with transaction.atomic():
+            root = Submission.objects.select_for_update().filter(
+                pk=self.parent_id or self.pk,
+                is_soft_deleted=False,
+            ).first()
+
+            if root is None:
+                return False
+
+            if self.parent_id:
+                submission = Submission.objects.select_for_update().filter(
+                    pk=self.pk,
+                    parent=root,
+                    is_soft_deleted=False,
+                ).first()
+
+                if submission is None:
+                    return False
+
+            else:
+                submission = root
+
+            previous_root_status = root.status
+
+            if submission.has_children:
+                targets = list(
+                    submission.children.select_for_update().filter(
+                        is_soft_deleted=False,
+                    ).order_by('pk')
+                )
+
+            else:
+                targets = [submission]
+
+            cancelled = False
+
+            for target in targets:
+                if target.status in (
+                    Submission.CANCELLED,
+                    Submission.FAILED,
+                    Submission.FINISHED,
+                ):
+                    continue
+
+                if target.celery_task_id:
+                    celery_app = app
+
+                    if target.queue:
+                        celery_app = app_for_vhost(
+                            str(target.queue.vhost)
+                        )
+
+                    transaction.on_commit(
+                        lambda celery_app=celery_app, task_id=str(target.celery_task_id):
+                            celery_app.control.revoke(
+                                task_id,
+                                terminate=True),
+                        robust=True,
+                    )
+
+                target.status = status
+                target.save(update_fields=['status'])
+
+                cancelled = True
+
+                transaction.on_commit(
+                    lambda target=target: send_submission_message(
+                        target,
+                        {
+                            "kind": "status_update",
+                            "status": target.status,
+                        },
+                    ),
+                    robust=True,
+                )
+
+            if root.has_children:
+                root.check_child_submission_statuses()
+
+                if root.status != previous_root_status:
+                    transaction.on_commit(
+                        lambda: send_submission_message(
+                            root,
+                            {
+                                "kind": "status_update",
+                                "status": root.status,
+                            },
+                        ),
+                        robust=True,
+                    )
+
+        self.refresh_from_db()
+
+        return cancelled
 
     def check_child_submission_statuses(self):
-        done_statuses = [self.FINISHED, self.FAILED, self.CANCELLED]
-        if all([status in done_statuses for status in self.children.values_list('status', flat=True)]):
-            self.status = 'Finished'
-            self.save()
+        """
+        Synchronize the parent status with its non-deleted children.
+
+        The parent is Finished when all children are terminal and
+        at least one child is Finished.
+        """
+        with transaction.atomic():
+            parent = Submission.objects.select_for_update().filter(
+                pk=self.pk,
+                has_children=True,
+                is_soft_deleted=False,
+            ).first()
+
+            if parent is None:
+                return
+
+            statuses = set(
+                parent.children.filter(
+                    is_soft_deleted=False
+                ).values_list('status', flat=True)
+            )
+
+            if not statuses:
+                new_status = Submission.CANCELLED
+
+            elif statuses == {Submission.SUBMITTING}:
+                new_status = Submission.SUBMITTING
+
+            elif statuses.issubset({
+                Submission.SUBMITTING,
+                Submission.SUBMITTED,
+            }):
+                new_status = Submission.SUBMITTED
+
+            elif any(
+                status not in (
+                    Submission.FINISHED,
+                    Submission.FAILED,
+                    Submission.CANCELLED,
+                )
+                for status in statuses
+            ):
+                new_status = Submission.RUNNING
+
+            elif Submission.FINISHED in statuses:
+                new_status = Submission.FINISHED
+
+            elif Submission.FAILED in statuses:
+                new_status = Submission.FAILED
+
+            else:
+                new_status = Submission.CANCELLED
+
+            if parent.status != new_status:
+                parent.status = new_status
+
+                update_fields = ['status']
+
+                if new_status == Submission.RUNNING and not parent.started_when:
+                    parent.started_when = now()
+                    update_fields.append('started_when')
+
+                parent.save(update_fields=update_fields)
+
+            self.status = parent.status
+            self.started_when = parent.started_when
 
     def calculate_scores(self):
         # leaderboards = self.phase.competition.leaderboards.all()
@@ -721,12 +1237,20 @@ class Submission(models.Model):
 
     @property
     def on_leaderboard(self):
-        on_leaderboard = False
-        if self.leaderboard:
-            on_leaderboard = True
-        elif self.has_children:
-            on_leaderboard = bool(self.children.first().leaderboard)
-        return on_leaderboard
+        if self.is_soft_deleted:
+            return False
+
+        if self.leaderboard_id:
+            return True
+
+        if self.has_children:
+            return any(
+                child.leaderboard_id is not None
+                for child in self.children.all()
+                if not child.is_soft_deleted
+            )
+
+        return False
 
 
 class CompetitionParticipant(models.Model):
@@ -749,6 +1273,9 @@ class CompetitionParticipant(models.Model):
 
     class Meta:
         unique_together = ('user', 'competition')
+        indexes = [
+            models.Index(fields=['competition', 'status'], name='participant_comp_status_idx'),
+        ]
 
     def __str__(self):
         return f"({self.id}) - User: {self.user.username} in Competition: {self.competition.title}"

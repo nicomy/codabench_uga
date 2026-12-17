@@ -1,16 +1,21 @@
 import json
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.core.paginator import Paginator
 from django.http import Http404, JsonResponse, HttpResponseForbidden, HttpResponseBadRequest, HttpResponseRedirect
 from django.views.generic import TemplateView, DetailView
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Q
 from django.contrib.auth.decorators import login_required
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.shortcuts import get_object_or_404
 
 from profiles.models import CustomGroup, User
 
 from .models import Competition, CompetitionParticipant
+from .public_competitions import DEFAULT_ORDERING, DEFAULT_FILTER_MODE, get_public_competitions, read_filters, query_string_without, \
+    get_sort_options, get_filter_pills, get_tag_categories, get_filter_mode_options, put_matching_tags_first, \
+    count_active_filters
+from pages.serializers import HomePageBenchmarkSerializer
 from django.db import transaction
 from django.urls import reverse
 from django.contrib import messages
@@ -25,6 +30,45 @@ class CompetitionManagement(LoginRequiredMixin, TemplateView):
 
 class CompetitionPublic(TemplateView):
     template_name = 'competitions/public.html'
+    # Why: 21 fills 7 full rows of 3 cards
+    competitions_per_page = 21
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        params = self.request.GET
+
+        filters = read_filters(params=params, user=self.request.user)
+        competitions = get_public_competitions(user=self.request.user, **filters)
+
+        # get_page shows the first page for an invalid number and the last page for a number that is too high
+        paginator = Paginator(object_list=competitions, per_page=self.competitions_per_page)
+        page = paginator.get_page(params.get('page'))
+
+        cards = HomePageBenchmarkSerializer(page.object_list, many=True).data
+        context['competitions'] = put_matching_tags_first(competitions=cards, selected_tag_ids=filters['tag_ids'])
+        context['page'] = page
+        # Why: the page links keep the search, filters and sort
+        context['page_query'] = query_string_without(params, 'page')
+
+        # Current values for the search box, the checkboxes, the dates, the Match buttons and the sort menu
+        context['filters'] = filters
+        context['default_ordering'] = DEFAULT_ORDERING
+        context['filter_mode_options'] = get_filter_mode_options(filter_mode=filters['filter_mode'])
+        # Why: the page script leaves the default mode out of the URL
+        context['default_filter_mode'] = DEFAULT_FILTER_MODE
+        context['active_filter_count'] = count_active_filters(filters=filters)
+
+        # The tag dropdowns of the Filters panel
+        context['tag_categories'] = get_tag_categories(selected_tag_ids=filters['tag_ids'])
+
+        context['sort_options'] = get_sort_options(params=params, ordering=filters['ordering'])
+        context['selected_sort_label'] = next(option['label'] for option in context['sort_options'] if option['is_selected'])
+
+        context['filter_pills'] = get_filter_pills(params=params, filters=filters, tag_categories=context['tag_categories'])
+        # Clear all keeps the sort. Why: the sort is not a filter.
+        context['clear_filters_url'] = f"?ordering={filters['ordering']}" if filters['ordering'] != DEFAULT_ORDERING else "?"
+
+        return context
 
 
 class CompetitionCreateForm(LoginRequiredMixin, TemplateView):
@@ -65,6 +109,7 @@ class CompetitionUpdateForm(LoginRequiredMixin, DetailView):
                 'queue': g.queue.name if g.queue else None,
                 'queue_id': g.queue.pk if g.queue else None,
                 'members': [u.username for u in g.user_set.all() if u.pk in participant_user_ids],
+                'is_selectable_by_participant': g.is_selectable_by_participant,
             }
             for g in groups_qs
         ], cls=DjangoJSONEncoder)
@@ -194,12 +239,14 @@ def competition_create_group(request, pk):
         name = (payload.get('name') or '').strip()
         queue_id = payload.get('queue_id')
         user_ids = payload.get('user_ids') or []
+        is_selectable_by_participant = bool(payload.get('is_selectable_by_participant'))
     else:
         name = (request.POST.get('name') or '').strip()
         queue_id = request.POST.get('queue_id') or None
         user_ids = request.POST.getlist('user_ids[]') or []
         if not user_ids and request.POST.get('user_ids'):
             user_ids = [u.strip() for u in request.POST.get('user_ids').split(',') if u.strip()]
+        is_selectable_by_participant = request.POST.get('is_selectable_by_participant') in ('true', 'on', '1')
 
     if not name:
         return HttpResponseBadRequest("Missing name")
@@ -217,7 +264,7 @@ def competition_create_group(request, pk):
 
     try:
         with transaction.atomic():
-            group = CustomGroup(name=stored_name)
+            group = CustomGroup(name=stored_name, is_selectable_by_participant=is_selectable_by_participant)
 
             if queue_id:
                 try:
@@ -255,6 +302,7 @@ def competition_create_group(request, pk):
                 'queue': group.queue.name if group.queue else None,
                 'queue_id': group.queue.pk if group.queue else None,
                 'members': members,
+                'is_selectable_by_participant': group.is_selectable_by_participant,
             }
 
     except ValueError as e:
@@ -294,12 +342,14 @@ def competition_update_group(request, pk, group_id):
         name = (payload.get('name') or '').strip()
         queue_id = payload.get('queue_id')
         user_ids = payload.get('user_ids', []) or []
+        is_selectable_by_participant = bool(payload.get('is_selectable_by_participant'))
     else:
         name = (request.POST.get('name') or '').strip()
         queue_id = request.POST.get('queue_id') or None
         user_ids = request.POST.getlist('user_ids[]') or []
         if not user_ids and request.POST.get('user_ids'):
             user_ids = [u.strip() for u in request.POST.get('user_ids').split(',') if u.strip()]
+        is_selectable_by_participant = request.POST.get('is_selectable_by_participant') in ('true', 'on', '1')
 
     if not name:
         return HttpResponseBadRequest("Missing name")
@@ -318,6 +368,7 @@ def competition_update_group(request, pk, group_id):
     try:
         with transaction.atomic():
             group.name = stored_name
+            group.is_selectable_by_participant = is_selectable_by_participant
 
             if queue_id:
                 try:
@@ -359,6 +410,7 @@ def competition_update_group(request, pk, group_id):
             'queue': group.queue.name if group.queue else None,
             'queue_id': group.queue.pk if group.queue else None,
             'members': list(group.user_set.values_list('username', flat=True)),
+            'is_selectable_by_participant': group.is_selectable_by_participant,
         }
     }
 
@@ -422,3 +474,22 @@ def _group_display_name(stored_name, competition_pk):
     if stored_name.startswith(prefix):
         return stored_name[len(prefix):]
     return stored_name
+
+
+@login_required
+@require_GET
+def competition_user_groups(request, pk):
+    competition = get_object_or_404(Competition, pk=pk)
+    user = request.user
+    groups = competition.participant_groups.filter(
+        user=user, is_selectable_by_participant=True
+    ).distinct()
+    data = [
+        {
+            'id': g.id,
+            'name': _group_display_name(g.name, competition.pk),
+            'queue': g.queue.pk if g.queue else None,
+        }
+        for g in groups
+    ]
+    return JsonResponse(data, safe=False)

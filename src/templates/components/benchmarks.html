@@ -1,0 +1,50 @@
+{# Featured, Popular and Recent benchmarks on the home page. #}
+{# Expects `featured_benchmarks`, `popular_benchmarks` and `recent_benchmarks` (serialized) in the context. #}
+
+<!-- Featured (hidden when nothing is featured) -->
+{% if featured_benchmarks %}
+<div class="page-section">
+    <div class="page-section-header">
+        <h2 class="page-section-title">Featured Benchmarks</h2>
+    </div>
+    <div class="card-grid">
+        {% for benchmark in featured_benchmarks %}
+            {% include "components/benchmark_card.html" with benchmark=benchmark featured=True %}
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
+<!-- Popular -->
+<div class="page-section">
+    <div class="page-section-header">
+        <h2 class="page-section-title">Popular Benchmarks</h2>
+        <a class="page-section-view-all" href="/competitions/public/?ordering=popular">View all <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+    </div>
+    {% if popular_benchmarks %}
+        <div class="card-grid">
+            {% for benchmark in popular_benchmarks %}
+                {% include "components/benchmark_card.html" with benchmark=benchmark %}
+            {% endfor %}
+        </div>
+    {% else %}
+        <p class="page-section-empty">No benchmarks yet.</p>
+    {% endif %}
+</div>
+
+<!-- Recent -->
+<div class="page-section">
+    <div class="page-section-header">
+        <h2 class="page-section-title">Recent Benchmarks</h2>
+        <a class="page-section-view-all" href="/competitions/public/?ordering=recent">View all <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+    </div>
+    {% if recent_benchmarks %}
+        <div class="card-grid">
+            {% for benchmark in recent_benchmarks %}
+                {% include "components/benchmark_card.html" with benchmark=benchmark %}
+            {% endfor %}
+        </div>
+    {% else %}
+        <p class="page-section-empty">No benchmarks yet.</p>
+    {% endif %}
+</div>

@@ -27,6 +27,12 @@ from urllib.request import urlretrieve
 from zipfile import ZipFile, BadZipFile
 from urllib3 import Retry
 
+from submission_update import (
+    patch_submission,
+    request_with_retry,
+    should_retry_submission_status,
+)
+
 from rich.pretty import pprint
 from rich.progress import Progress
 from kombu import Queue, Exchange
@@ -149,12 +155,17 @@ class Settings:
     COMPETITION_CONTAINER_HTTP_PROXY = get("COMPETITION_CONTAINER_HTTP_PROXY", "")
     COMPETITION_CONTAINER_HTTPS_PROXY = get("COMPETITION_CONTAINER_HTTPS_PROXY", "")
 
-    CODALAB_IGNORE_CLEANUP_STEP = to_bool(get("CODALAB_IGNORE_CLEANUP_STEP"))
+    COMPUTE_WORKER_NO_CLEANUP = to_bool(get("COMPUTE_WORKER_NO_CLEANUP", "False"))
 
     WORKER_BUNDLE_URL_REWRITE = get("WORKER_BUNDLE_URL_REWRITE", "").strip()
     HUMAN_IN_THE_LOOP = (
         get("HUMAN_IN_THE_LOOP", "false").lower() == "true"
     )
+    COMPETITION_ALLOW_IMAGE_PULL = to_bool(get("COMPETITION_ALLOW_IMAGE_PULL", "True"))
+
+    COMPUTE_WORKER_DISABLE_LOG_UPLOAD = to_bool(get("COMPUTE_WORKER_DISABLE_LOG_UPLOAD", "False"))
+    COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD = to_bool(get("COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD", "False"))
+
 
 
 # -----------------------------------------------
@@ -207,6 +218,10 @@ logger.info(
     f"{'with GPU capabilities: ' + Settings.GPU_DEVICE if Settings.USE_GPU else 'without GPU capabilities'}. "
     f"Network disabled for the competition container is set to {Settings.COMPETITION_CONTAINER_NETWORK_DISABLED}"
 )
+if Settings.COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD:
+    logger.warning("COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD is set to True, setting COMPUTE_WORKER_NO_CLEANUP to True")
+    Settings.COMPUTE_WORKER_NO_CLEANUP = True
+
 
 # Intializing client
 # NOTE: CONTAINER_SOCKET is set in Settings based on CONTAINER_ENGINE_EXECUTABLE which must has either podman or docker
@@ -217,7 +232,7 @@ client = docker.APIClient(
 
 
 # -----------------------------------------------
-# Show Progress bar on downloading images
+# Show Progress bar when downloading images
 # -----------------------------------------------
 tasks = {}
 
@@ -323,6 +338,13 @@ class ExecutionTimeLimitExceeded(Exception):
     pass
 
 
+def mask_secret(data):
+    """Return a copy of a request payload that is safe to log."""
+    if isinstance(data, dict) and "secret" in data:
+        return {**data, "secret": "********"}
+    return data
+
+
 # -----------------------------------------------
 # Local setups where public S3 URLs are not directly reachable from workers
 # -----------------------------------------------
@@ -384,11 +406,19 @@ def run_wrapper(run_args):
                         )
                     )
 
-            run.push_scores()
         run.push_output()
 
-        if run.is_scoring and run.human_in_the_loop:
+        # Only mark the submission finished once its output and scores are
+        # uploaded, so a failed upload ends in FAILED instead of a FINISHED
+        # submission without scores. The scores go last: uploading them puts
+        # the submission on the leaderboard, so nothing else may fail after.
+        if run.is_scoring:
+            run.push_scores()
             run._update_status(SubmissionStatus.FINISHED)
+        else:
+            # SCORING makes the API dispatch the scoring run, which reads the
+            # predictions, so only send it once they are uploaded.
+            run._update_status(SubmissionStatus.SCORING)
 
     except DockerImagePullException as e:
         msg = str(e).strip()
@@ -408,10 +438,15 @@ def run_wrapper(run_args):
     except SubmissionException as e:
         msg = str(e).strip()
         if msg:
-            msg = f"Submission failed: {msg}. See logs for more details."
+            if Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                msg = f"Submission failed: {msg}. Contact the Organizer(s) for more details."
+            else:
+                msg = f"Submission failed: {msg}. See logs for more details."
         else:
-            msg = "Submission failed. See logs for more details."
-
+            if Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                msg = "Submission failed. Contact the Organizer(s) for more details."
+            else:
+                msg = "Submission failed. See logs for more details."
         run._update_status(SubmissionStatus.FAILED, extra_information=msg)
         raise
 
@@ -453,13 +488,11 @@ def replace_legacy_metadata_command(
     return command
 
 
-def md5(filename):
-    """Given some file return its md5, works well on large files"""
-    hash_md5 = hashlib.md5()
+def file_checksum(filename, algorithm):
+    """Given some file return its md5 or sha256, works well on large files"""
     with open(filename, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-    return hash_md5.hexdigest()
+        digest = hashlib.file_digest(f, algorithm)
+    return digest.hexdigest()
 
 
 def get_folder_size_in_gb(folder):
@@ -529,14 +562,37 @@ class Run:
         self.run_related_name = (
             f"uPK-{run_args['user_pk']}_sID-{run_args['id']}"
         )
+        if run_args["is_scoring"]:
+            task_type = "scoring_program"
+        else:
+            task_type = "ingestion"
+
         # Directories for the run
         self.watch = True
         self.completed_program_counter = 0
-        self.root_dir = tempfile.mkdtemp(prefix=f'{self.run_related_name}__', dir=Settings.BASE_DIR)
+        # Create the folder then save the path to root_dir
+        self.submission_run_directory = Settings.BASE_DIR + f'{self.run_related_name}__'
+        try:
+            os.mkdir(self.submission_run_directory + task_type, mode=0o700)
+        except FileExistsError:
+            folder_to_delete = self.submission_run_directory + task_type
+            if folder_to_delete == "/":
+                logger.error("Trying to delete /")
+            else:
+                logger.warning("Folder already exists. This might be a re-run. Deleting content so that we can continue...")
+                shutil.rmtree(folder_to_delete)
+                os.mkdir(self.submission_run_directory + task_type, mode=0o700)
+        except Exception as e:
+            logger.error(e)
+
+        self.root_dir = self.submission_run_directory + task_type
+
         self.bundle_dir = os.path.join(self.root_dir, "bundles")
         self.input_dir = os.path.join(self.root_dir, "input")
         self.output_dir = os.path.join(self.root_dir, "output")
-        self.data_dir = os.path.join(Settings.HOST_DIRECTORY, "data")  # absolute path to data in the host
+        self.data_dir = os.path.join(Settings.BASE_DIR, "data")            # path inside the worker container
+        self.reference_dir = os.path.join(Settings.BASE_DIR, "reference")  # path inside the worker container
+        self.model_cache_dir = os.path.join(Settings.BASE_DIR, "model_cache")
         self.logs = {}
 
         # Details for submission
@@ -546,7 +602,10 @@ class Run:
         self.submissions_api_url = run_args["submissions_api_url"]
         self.container_image = run_args["docker_image"]
         self.secret = run_args["secret"]
-        self.prediction_result = run_args["prediction_result"]
+        if Settings.COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD:
+            self.prediction_result = "Prediction Upload Disabled."
+        else:
+            self.prediction_result = run_args["prediction_result"]
         self.scoring_result = run_args.get("scoring_result")
         self.execution_time_limit = run_args["execution_time_limit"]
         # ----- HITL ------
@@ -584,15 +643,33 @@ class Run:
         self.websocket_url = f"{websocket_scheme}://{websocket_host}/submission_input/{self.user_pk}/{self.submission_id}/{self.secret}/"
 
         # Nice requests adapter with generous retries/etc.
+        # PATCH is deliberately not in allowed_methods: submission PATCHes are
+        # not all idempotent (the SCORING status dispatches a scoring task, and
+        # some _update_submission payloads append to server-side fields), so a
+        # transport-level replay after an ambiguous 5xx could repeat those side
+        # effects. Connect errors are still retried for every method because
+        # the request never reached the server. Status updates that are safe
+        # to repeat are retried explicitly through status_requests_session and
+        # submission_update.patch_submission.
         self.requests_session = requests.Session()
         adapter = requests.adapters.HTTPAdapter(
             max_retries=Retry(
                 total=3,
                 backoff_factor=1,
+                status_forcelist=[500, 502, 503, 504],
+                allowed_methods=["GET", "PUT"],
             )
         )
         self.requests_session.mount("http://", adapter)
         self.requests_session.mount("https://", adapter)
+
+        # Status updates use a dedicated session without adapter-level retries.
+        # This keeps the application-level retry bound exact and avoids stacking
+        # the existing transport retries with the status retry loop.
+        self.status_requests_session = requests.Session()
+        status_adapter = requests.adapters.HTTPAdapter(max_retries=0)
+        self.status_requests_session.mount("http://", status_adapter)
+        self.status_requests_session.mount("https://", status_adapter)
 
     async def watch_detailed_results(self):
         """Watches files alongside scoring + program containers, currently only used
@@ -637,18 +714,35 @@ class Run:
     def push_logs(self):
         """Upload any collected logs, even in case of crash.
         """
-        try:
-            for kind, logs in (self.logs or {}).items():
-                for stream_key in ("stdout", "stderr"):
-                    entry = logs.get(stream_key) if isinstance(logs, dict) else None
-                    if not entry:
-                        continue
-                    location = entry.get("location")
-                    data = entry.get("data") or b""
-                    if location:
-                        self._put_file(location, raw_data=data)
-        except Exception as e:
-            logger.exception(f"Failed best-effort log upload: {e}")
+        if not Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+            try:
+                for kind, logs in (self.logs or {}).items():
+                    for stream_key in ("stdout", "stderr"):
+                        entry = logs.get(stream_key) if isinstance(logs, dict) else None
+                        if not entry:
+                            continue
+                        location = entry.get("location")
+                        data = entry.get("data") or b""
+                        if location:
+                            self._put_file(location, raw_data=data)
+            except Exception as e:
+                logger.exception(f"Failed best-effort log upload: {e}")
+
+        else:
+            try:
+                logs_path = os.path.join(self.root_dir, "logs")
+                with open(logs_path, "w") as f:
+                    for kind, logs in (self.logs or {}).items():
+                        for stream_key in ("stdout", "stderr"):
+                            entry = logs.get(stream_key) if isinstance(logs, dict) else None
+                            if not entry:
+                                continue
+                            location = entry.get("location")
+                            data = entry.get("data") or b""
+                            if location:
+                                f.write(str(data))
+            except Exception as e:
+                logger.exception(f"Failed best-effort log file creation: {e}")
 
     def get_detailed_results_file_path(self):
         default_detailed_results_path = os.path.join(
@@ -746,13 +840,20 @@ class Run:
             ]
         return [run_args[name] for name in DETAILED_OUTPUT_NAMES]
 
-    def _update_submission(self, data):
+    def _update_submission(self, data, retry=False):
         url = f"{self.submissions_api_url}/submissions/{self.submission_id}/"
         data["secret"] = self.secret
 
-        logger.info(f"Updating submission @ {url} with data = {data}")
+        logger.info(f"Updating submission @ {url} with data = {mask_secret(data)}")
 
-        resp = self.requests_session.patch(url, data=data, timeout=150)
+        session = self.status_requests_session if retry else self.requests_session
+        resp = patch_submission(
+            session,
+            url,
+            data,
+            timeout=150,
+            retry=retry,
+        )
         if resp.status_code == 200:
             logger.info("Submission updated successfully!")
         else:
@@ -769,46 +870,80 @@ class Run:
             )
         data = {"status": status, "status_details": extra_information}
         try:
-            self._update_submission(data)
+            self._update_submission(
+                data,
+                retry=should_retry_submission_status(status),
+            )
         except Exception as e:
-            # Always catch exception and never raise error
             logger.exception(f"Failed to update submission status to {status}: {e}")
+            # Re-raise for terminal statuses so Celery marks the task as failed,
+            # and for SCORING: it is not retried, and a lost SCORING would
+            # otherwise leave the submission in Running forever. run_wrapper
+            # then marks it Failed.
+            if status in (
+                SubmissionStatus.FINISHED,
+                SubmissionStatus.FAILED,
+                SubmissionStatus.SCORING,
+            ):
+                raise
 
     def _get_container_image(self, image_name):
         logger.info("Running pull for image: {}".format(image_name))
         retries, max_retries = (0, 3)
-        while retries < max_retries:
-            try:
-                with Progress() as progress:
-                    resp = client.pull(image_name, stream=True, decode=True)
-                    for line in resp:
-                        if isinstance(line, dict) and line.get("error"):
-                            raise DockerImagePullException(line["error"])
-                        show_progress(line, progress)
-                    break  # Break if the loop is successful to exit "with Progress() as progress"
+        if Settings.COMPETITION_ALLOW_IMAGE_PULL:
+            while retries < max_retries:
+                try:
+                    with Progress() as progress:
+                        resp = client.pull(image_name, stream=True, decode=True)
+                        for line in resp:
+                            if isinstance(line, dict) and line.get("error"):
+                                raise DockerImagePullException(line["error"])
+                            show_progress(line, progress)
+                        break  # Break if the loop is successful to exit "with Progress() as progress"
 
-            except (docker.errors.APIError, Exception) as pull_error:
-                retries += 1
-                if retries >= max_retries:
-                    logger.error(
-                        "There was a problem pulling the image : " + str(pull_error)
-                    )
-                    # Prepare data to be sent to submissions api
-                    docker_pull_fail_data = {
-                        "type": "Docker_Image_Pull_Fail",
-                        "error_message": pull_error,
-                        "is_scoring": self.is_scoring,
-                    }
-                    # Send data to be written to ingestion logs
-                    self._update_submission(docker_pull_fail_data)
-                    # Send error through web socket to the frontend
-                    asyncio.run(self._send_data_through_socket(str(pull_error)))
-                    raise DockerImagePullException(
-                        f"Pull for {image_name} failed! Check the logs for more information"
-                    )
+                except (docker.errors.APIError, Exception) as pull_error:
+                    retries += 1
+                    if retries >= max_retries:
+                        logger.error(
+                            "There was a problem pulling the image : " + str(pull_error)
+                        )
+                        # Prepare data to be sent to submissions api
+                        docker_pull_fail_data = {
+                            "type": "Docker_Image_Pull_Fail",
+                            "error_message": pull_error,
+                            "is_scoring": self.is_scoring,
+                        }
+                        # Send data to be written to ingestion logs
+                        self._update_submission(docker_pull_fail_data)
+                        # Send error through web socket to the frontend
+                        asyncio.run(self._send_data_through_socket(str(pull_error)))
+                        if Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                            raise DockerImagePullException(
+                                f"Pull for {image_name} failed! Contact the Organizer(s) for more details."
+                            )
+                        else:
+                            raise DockerImagePullException(
+                                    f"Pull for {image_name} failed! Check the logs for more information"
+                                )
+                    else:
+                        logger.warning("Failed. Retrying in 5 seconds...")
+                        time.sleep(5) # Wait 5 seconds before retrying
+        else:
+            logger.info("COMPETITION_ALLOW_IMAGE_PULL is set to False, using local image if it exists")
+            try:
+                if client.inspect_image(image_name):
+                    logger.warning("Image found, continuing")
                 else:
-                    logger.warning("Failed. Retrying in 5 seconds...")
-                    time.sleep(5)  # Wait 5 seconds before retrying
+                    logger.error("Image not found, aborting")
+            except Exception as e:
+                raise DockerImagePullException(f"Pull for {image_name} failed! COMPETITION_ALLOW_IMAGE_PULL is set to False, make sure the image is available locally")
+                docker_pull_fail_data = {
+                            "type": "Docker_Image_Pull_Fail",
+                            "error_message": "COMPETITION_ALLOW_IMAGE_PULL set to False but image is not present locally",
+                            "is_scoring": self.is_scoring,
+                }
+                self._update_submission(docker_pull_fail_data)
+
 
     async def _send_data_through_socket(self, error_message):
         """
@@ -944,7 +1079,8 @@ class Run:
             "SYS_CHROOT",
         ]
 
-        # Configure whether or not we use the GPU. Also setting auto_remove to False because
+        # Configure whether or not we use the GPU. Also setting auto_remove to False because removing too fast 
+        # can bug out the worker (can't get the logs fast enough)
         if Settings.CONTAINER_ENGINE_EXECUTABLE == Settings.DOCKER:
             security_options = ["no-new-privileges"]
         else:
@@ -979,23 +1115,27 @@ class Run:
         # Creating container
         # COMPETITION_CONTAINER_NETWORK_DISABLED: Disable or not the competition container access to Internet (False by default)
         # HTTP and HTTPS proxy for the competition container if needed
-        container = client.create_container(
-            self.container_image,
-            name=container_name,
-            host_config=host_config,
-            detach=False,
-            volumes=volumes_host,
-            command=command,
-            working_dir="/app/program",
-            environment=[
-                "PYTHONUNBUFFERED=1",
-                "http_proxy=" + Settings.COMPETITION_CONTAINER_HTTP_PROXY,
-                "https_proxy=" + Settings.COMPETITION_CONTAINER_HTTPS_PROXY,
-            ],
-            network_disabled=Settings.COMPETITION_CONTAINER_NETWORK_DISABLED,
-        )
+        try:
+            container = client.create_container(
+                self.container_image,
+                name=container_name,
+                host_config=host_config,
+                detach=False,
+                volumes=volumes_host,
+                command=command,
+                working_dir="/app/program",
+                environment=[
+                    "PYTHONUNBUFFERED=1",
+                    "http_proxy=" + Settings.COMPETITION_CONTAINER_HTTP_PROXY,
+                    "https_proxy=" + Settings.COMPETITION_CONTAINER_HTTPS_PROXY,
+                ],
+                network_disabled=Settings.COMPETITION_CONTAINER_NETWORK_DISABLED,
+            )
 
-        logger.debug("Created container: " + str(container))
+            logger.debug("Created container: " + str(container))
+        except Exception as e:
+            logger.error(f"Error {e}")
+            raise SubmissionException(str(e))
 
         return container
 
@@ -1018,21 +1158,24 @@ class Run:
         # Create a websocket to send the logs in real time to the codabench instance
         # We need to set a timeout for the websocket connection otherwise the program will get stuck if he websocket does not connect.
         websocket = None
-        try:
-            websocket_url = f"{self.websocket_url}?kind={kind}"
-            logger.debug(f"Connecting to {websocket_url} for container {str(container.get('Id'))}")
-            websocket = await asyncio.wait_for(
-                websockets.connect(websocket_url), timeout=10.0
-            )
-            logger.debug(f"connected to {websocket_url} for container {str(container.get('Id'))}")
 
-        except Exception as e:
-            logger.error(
-                f"There was an error trying to connect to the websocket on the codabench instance: {e}"
-            )
+        # Do not create a websocket if the real time logs are not wanted (Silent Compute Worker)
+        if not Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+            try:
+                websocket_url = f"{self.websocket_url}?kind={kind}"
+                logger.debug(f"Connecting to {websocket_url} for container {str(container.get('Id'))}")
+                websocket = await asyncio.wait_for(
+                    websockets.connect(websocket_url), timeout=10.0
+                )
+                logger.debug(f"connected to {websocket_url} for container {str(container.get('Id'))}")
 
-            if Settings.LOG_LEVEL == Settings.LOG_LEVEL_DEBUG:
-                logger.exception(e)
+            except Exception as e:
+                logger.error(
+                    f"There was an error trying to connect to the websocket on the codabench instance: {e}"
+                )
+
+                if Settings.LOG_LEVEL == Settings.LOG_LEVEL_DEBUG:
+                    logger.exception(e)
 
         start = time.time()
 
@@ -1048,6 +1191,7 @@ class Run:
             )
 
             # If we enter the for loop after the container exited, the program will get stuck
+            # Do not send the real time logs if they are not wanted (Silent Compute Worker)
             if client.inspect_container(container)["State"]["Status"].lower() == "running":
                 logger.debug(
                     "Show the logs and stream them to codabench " + container.get("Id")
@@ -1057,25 +1201,27 @@ class Run:
                     if log[0] is not None:
                         stdout_chunks.append(log[0])
                         logger.info(log[0].decode())
-                        try:
-                            if websocket is not None:
-                                await websocket.send(
-                                    json.dumps({"kind": kind, "message": log[0].decode()})
-                                )
-                        except Exception as e:
-                            logger.error(e)
+                        if not Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                            try:
+                                if websocket is not None:
+                                    await websocket.send(
+                                        json.dumps({"kind": kind, "message": log[0].decode()})
+                                    )
+                            except Exception as e:
+                                logger.error(e)
 
                     # Errors
                     elif log[1] is not None:
                         stderr_chunks.append(log[1])
                         logger.error(log[1].decode())
-                        try:
-                            if websocket is not None:
-                                await websocket.send(
-                                    json.dumps({"kind": kind, "message": log[1].decode()})
-                                )
-                        except Exception as e:
-                            logger.error(e)
+                        if not Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                            try:
+                                if websocket is not None:
+                                    await websocket.send(
+                                        json.dumps({"kind": kind, "message": log[1].decode()})
+                                    )
+                            except Exception as e:
+                                logger.error(e)
 
         except (docker.errors.NotFound, docker.errors.APIError) as e:
             logger.error(e)
@@ -1091,15 +1237,17 @@ class Run:
             # Gets the logs of the container, sperating stdout and stderr (first and second position) thanks for demux=True
             return_Code = client.wait(container)
             logs_Unified = (b"".join(stdout_chunks), b"".join(stderr_chunks))
-            logger.debug(
-                f"WORKER_MARKER: Disconnecting from {websocket_url}, program counter = {self.completed_program_counter}"
-            )
-            if websocket is not None:
-                try:
-                    await websocket.close()
-                    await websocket.wait_closed()
-                except Exception as e:
-                    logger.error(e)
+
+            if not Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD:
+                logger.debug(
+                    f"WORKER_MARKER: Disconnecting from {websocket_url}, program counter = {self.completed_program_counter}"
+                )
+                if websocket is not None:
+                    try:
+                        await websocket.close()
+                        await websocket.wait_closed()
+                    except Exception as e:
+                        logger.error(e)
             client.remove_container(container, v=True, force=True)
 
             logger.debug(f"Container {container.get('Id')} exited with status code : {str(return_Code['StatusCode'])}")
@@ -1215,7 +1363,7 @@ class Run:
         volumes_host = [
             self._get_host_path(program_dir),
             self._get_host_path(self.output_dir),
-            self.data_dir,
+            self._get_host_path(self.data_dir),
             self._get_host_path(self.root_dir, "submission")
         ]
         volumes_config = {
@@ -1235,8 +1383,15 @@ class Run:
             volumes_host.extend([self._get_host_path(self.input_dir)])
             volumes_config.update({volumes_host[-1]: {"bind": "/app/input"}})
 
+            # Reference data, only for the scoring phase.
+            volumes_host.extend([self._get_host_path(self.reference_dir)])
+            volumes_config.update({volumes_host[-1]: {"bind": "/app/reference", "mode": "ro"}})
+
         # During Ingestion: Add `/app/input_data` to volumes_host and update volumes_config
         if kind == ProgramKind.INGESTION_PROGRAM:
+            # Model cache, instead of having to download it every time
+            volumes_host.extend([self._get_host_path(self.model_cache_dir)])
+            volumes_config.update({volumes_host[-1]: {"bind": "/app/model_cache"}})
             # NOTE: self.input_data is valid when running an ingestion program and competition task has input data
             if self.input_data:
                 volumes_host.extend([self._get_host_path(self.root_dir, "input_data")])
@@ -1381,24 +1536,36 @@ class Run:
             (self.input_data, "input_data"),
             (self.reference_data, "input/ref"),
         ]
-        if self.is_scoring:
+        if self.is_scoring and not Settings.COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD:
             # Send along submission result so scoring_program can get access
             bundles += [(self.prediction_result, "input/res")]
+        elif self.is_scoring:
+            bundles += [("local_prediction_results", "submission")]
 
         for url, path in bundles:
             if url is not None:
                 # At the moment let's just cache input & reference data
                 cache_this_bundle = path in ("input_data", "input/ref")
-                zip_file = self._get_bundle(url, path, cache=cache_this_bundle)
+                if url == "local_prediction_results" and self.is_scoring:
+                    submission_run_directory_ingestion = self.submission_run_directory + "ingestion/output/"
+                    submission_run_directory_scoring = self.submission_run_directory + "scoring_program/submission/"
+                    try:
+                        shutil.copytree(submission_run_directory_ingestion, submission_run_directory_scoring, dirs_exist_ok=True)
+                    except Exception as e:
+                        logger.error(e)
+                        raise SubmissionException("Can't copy file. Make sure the folder exists and that you are using only one compute worker")
+                else:
+                    zip_file = self._get_bundle(url, path, cache=cache_this_bundle)
+                    sha256_checksum = file_checksum(zip_file, "sha256")
+                    logger.info(f"{path} has a SHA256 checksum of {sha256_checksum}")
 
                 # Computing checksum of the submission file during ingestion run
                 if url == self.submission_data and not self.is_scoring:
                     # We want to get a checksum of submissions so we can check if they are
                     # a solution, or maybe match them against other submissions later
-                    logger.info(f"Beginning MD5 checksum of submission: {zip_file}")
-                    checksum = md5(zip_file)
-                    logger.info(f"Checksum result: {checksum}")
-                    self._update_submission({"md5": checksum})
+                    md5_checksum = file_checksum(zip_file, "md5")
+                    logger.info(f"{path} has a MD5 checksum of {md5_checksum}")
+                    self._update_submission({"md5": md5_checksum})
 
         # During scoring: copy submission files into "input/res"
         if self.is_scoring:
@@ -1459,6 +1626,7 @@ class Run:
                 self._run_program_directory(kind=ProgramKind.INGESTION_PROGRAM, program_dir=ingestion_program_dir),
             ])
 
+        logger.info(tasks)
         gathered_tasks = asyncio.gather(*tasks, return_exceptions=True)
 
         task_results = []  # will store results/exceptions from gather
@@ -1556,12 +1724,14 @@ class Run:
                     self.ingestion_program_exit_code = return_code
                     self.ingestion_program_elapsed_time = elapsed_time
                 logger.info(f"[exited with {logs['returncode']}]")
-                for key, value in logs.items():
-                    if key not in ["stdout", "stderr"]:
-                        continue
-                    if value["data"]:
-                        logger.info(f"[{key}]\n{value['data']}")
-                        self._put_file(value["location"], raw_data=value["data"])
+                if Settings.COMPUTE_WORKER_DISABLE_LOG_UPLOAD == False:
+                    for key, value in logs.items():
+                        if key not in ["stdout", "stderr"]:
+                            continue
+                        if value["data"]:
+                            logger.info(f"[{key}]\n{value['data']}")
+                            self._put_file(value["location"], raw_data=value["data"])
+
 
                 # set logs of this kind to None, since we handled them already
                 logger.info("Program finished")
@@ -1594,11 +1764,9 @@ class Run:
                 # Raise so upstream marks failed immediately
                 raise SubmissionException("Child task failed or non-zero return code")
 
-            if not self.human_in_the_loop:
-                self._update_status(SubmissionStatus.FINISHED)
-
-        else:
-            self._update_status(SubmissionStatus.SCORING)
+            # FINISHED is sent by run_wrapper once scores and output are uploaded.
+        # For a prediction run, SCORING is sent by run_wrapper once the
+        # predictions are uploaded.
 
     def wait_for_human_validation(self):
         container_output_dir = self.output_dir
@@ -1711,10 +1879,34 @@ class Run:
             "secret": self.secret,
             "scores": scores,
         }
-        logger.info(f"Submitting these scores to {url}: {scores} with data = {data}")
-        resp = self.requests_session.post(url, json=data)
-        logger.info(resp)
-        logger.info(str(resp.content))
+        logger.info(f"Submitting these scores to {url}: {scores} with data = {mask_secret(data)}")
+        # Retry transient failures on the no-retry status session so the attempt
+        # bound is exact. A retry after a POST that timed out but succeeded gets
+        # 409 from the API (scores already exist), which counts as success.
+        try:
+            resp = request_with_retry(
+                self.status_requests_session,
+                "POST",
+                url,
+                json=data,
+                retry=True,
+                timeout=(10, 150),
+            )
+        except requests.RequestException as e:
+            raise SubmissionException(f"Failed to upload scores: {e}") from e
+
+        if resp.status_code == 409:
+            logger.warning(
+                f"Scores already uploaded for submission {self.submission_id}, "
+                "likely by an earlier attempt. Treating as success."
+            )
+            return
+        if not 200 <= resp.status_code < 300:
+            raise SubmissionException(
+                f"Failed to upload scores: status={resp.status_code}, "
+                f"response={resp.text[:500]}"
+            )
+        logger.info(f"Scores uploaded successfully for submission {self.submission_id}")
 
     def push_output(self):
         """Output is pushed at the end of both prediction and scoring steps."""
@@ -1746,15 +1938,16 @@ class Run:
             raise SubmissionException("Failed to write metadata file.")
 
         if not self.is_scoring:
-            self._put_dir(self.prediction_result, self.output_dir)
+            if not Settings.COMPUTE_WORKER_DISABLE_PREDICTION_UPLOAD:
+                self._put_dir(self.prediction_result, self.output_dir)
         else:
             self._put_dir(self.scoring_result, self.output_dir)
 
     def clean_up(self):
         self.stop_hitl_http_server()
-        if Settings.CODALAB_IGNORE_CLEANUP_STEP:
+        if Settings.COMPUTE_WORKER_NO_CLEANUP:
             logger.warning(
-                f"CODALAB_IGNORE_CLEANUP_STEP mode enabled, ignoring clean up of: {self.root_dir}"
+                f"COMPUTE_WORKER_NO_CLEANUP mode enabled, ignoring clean up of: {self.root_dir}"
             )
             return
 

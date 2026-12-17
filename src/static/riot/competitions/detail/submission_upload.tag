@@ -52,6 +52,27 @@
                     </div>
                 </div>
 
+                <div class="ui vertical accordion menu" style="width: 36%;" id="select_groups_accordion" if="{available_groups}" hide="{!available_groups || available_groups.length === 0}">
+                    <div class="item">
+                        <a class="title">
+                            <i class="dropdown icon"></i>
+                            Submit to Group
+                        </a>
+                        <div class="content">
+                            <div class="ui form">
+                                <div class="grouped fields">
+                                    <div each="{group in available_groups}" class="field">
+                                        <div class="ui checkbox">
+                                            <input type="checkbox" name="group-{group.id}" id="group-{group.id}" checked="{group._checked !== false}" onclick="{toggle_group_checkbox.bind(this, group)}">
+                                            <label for="group-{group.id}">{group.name}</label>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="ui six wide field">
                     <label>Submit as:
                     <span class="ui mini circular icon button"
@@ -173,9 +194,10 @@
         self.selected_tasks = undefined
 
         self.children = []
-        self.children_statuses = {}
         self.datasets = {}
         self.organizations = []
+
+        self.available_groups = []
 
         self.one('mount', function () {
             CODALAB.api.get_user_participant_organizations()
@@ -193,12 +215,21 @@
                 onClose: () => segment.hide(),
             })
 
-            // File upload handler
+            CODALAB.api.get_user_participant_groups(self.opts.competition.id)
+                .done((data) => {
+                    self.available_groups = (data || []).map(g => Object.assign({}, g, { _checked: true }))
+                    self.update()
+                })
+
+            self.toggle_group_checkbox = function (group, e) {
+                group._checked = e.target.checked
+            }
+
             $(self.refs.data_file.refs.file_input).on('change', self.check_can_upload)
             self.setup_autoscroll()
             self.setup_websocket()
-        }) 
-        
+        })
+
         // Function to capture change of `submit as` dropdown
         // Redirect to Add organization if selected option is Add Organizaiton
         $(document).on('change','#organization_dropdown',function(){
@@ -252,7 +283,6 @@
                 const msg_signature = `${event_data.type}-${event_data.submission_id}-${JSON.stringify(event_data.data)}`;
                 // Skip if we've already processed this exact message
                 if (self.processed_messages.has(msg_signature)) {
-                    console.log("Skipping duplicate message:", msg_signature);
                     return;
                 }
                 
@@ -278,13 +308,9 @@
                 }
             })
             self.ws.addEventListener("open", function(event){
-                console.log("WebSocket connected");
                 // we're connected, so now try to pull logs (otherwise we may hit a race condition,
                 // maybe we don't have submissions yet?)
                 self.pull_logs()
-            })
-            self.ws.addEventListener("close", function(event) {
-                console.log("WebSocket disconnected, reconnecting...");
             })
             self.ws.addEventListener("error", function(event) {
                 console.error("WebSocket error:", event);
@@ -294,27 +320,30 @@
 
         self.handle_websocket = function (submission_id, data) {
             submission_id = _.toNumber(submission_id)
+
             if (self.selected_submission.id !== submission_id && !_.includes(self.children, submission_id)) {
                 // not a submission we care about
                 return
             }
-            let done_states = ['Finished', 'Cancelled', 'Unknown', 'Failed']
+
             let message = data.message
             let kind = data.kind
+
             if (kind === 'status_update') {
-                if (submission_id !== self.selected_submission.id) {
-                    self.children_statuses[submission_id] = data.status
-                    if (_.every(self.children, child => _.includes(done_states, self.children_statuses[child]))) {
-                        CODALAB.events.trigger('submission_status_update', {
-                            submission_id: self.selected_submission.id,
-                            status: 'Finished'
-                        })
-                    }
-                }
                 self.status_received = true
-                CODALAB.events.trigger('submission_status_update', {submission_id: submission_id, status: data.status})
+
+                CODALAB.events.trigger('submission_status_update', {
+                    submission_id: submission_id,
+                    status: data.status
+                })
+
             } else if (kind === 'child_update') {
-                self.children.push(data.child_id)
+                let child_id = _.toNumber(data.child_id)
+
+                if (!_.includes(self.children, child_id)) {
+                    self.children.push(child_id)
+                }
+
                 self.update()
                 $('.menu .item', self.root).tab()
             } else if (kind === 'detailed_result_update') {
@@ -432,7 +461,7 @@
             let form_array = $(self.refs.form).serializeArray()
             let form_json = {}
             for (answer of form_array) {
-                if(!answer['name'].startsWith('task-')){
+                if(!answer['name'].startsWith('task-') && !answer['name'].startsWith('group-')){
                     if(answer['value'] === 'true'){
                         form_json[answer['name']] = true
                     }
@@ -460,13 +489,17 @@
             } else if(self.selected_tasks.length === 1){
                 task_ids_to_run = [self.selected_tasks[0].id]
             }
+
+            let selected_group_ids = self.available_groups
+                .filter(g => g._checked !== false)
+                .map(g => g.id)
+
             var data_file_metadata = {
                 type: 'submission',
                 competition: self.opts.competition.id
             }
             var data_file = self.refs.data_file.refs.file_input.files[0]
             self.children = []
-            self.children_statuses = {}
             CODALAB.api.create_dataset(data_file_metadata, data_file, self.file_upload_progress_handler)
                 .done(function (data) {
                     self.lines = {}
@@ -485,7 +518,8 @@
                         "fact_sheet_answers": self.get_fact_sheet_answers(),
                         "tasks": task_ids_to_run,
                         "organization": organization,
-                        "queue": self.opts.competition.queue ? self.opts.competition.queue.id : null
+                        "queue": self.opts.competition.queue ? self.opts.competition.queue.id : null,
+                        "selected_groups": selected_group_ids
                     })
                         .done(function (data) {
                             CODALAB.events.trigger('new_submission_created', data)
